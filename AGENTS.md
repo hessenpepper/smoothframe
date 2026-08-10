@@ -309,7 +309,7 @@ S9. **The coverage sweep (R=100..300 by 10, k=0.75, blend 2s) — R=200 is a wal
       NOTE: an earlier reactive controller (`stage2_plan.py`) was built, tuned and
       then REMOVED once this replaced it — it is in git history up to commit
       f1c2623 if a comparison render is ever needed. Its `data/camerapath_640_*`
-      artifacts may still be on disk but are no longer reproducible.
+      artifacts have been deleted (they were not reproducible without the script).
 - [~] Stage 3 — WORKS, not yet a script. Pattern: `draw_path.py --crop-out`
       (cv2 per-frame crop, silent) → ffmpeg remux source audio + h264:
       `ffmpeg -ss <startS> -t <durS> -i <source> -i <silentcrop> -map 1:v:0
