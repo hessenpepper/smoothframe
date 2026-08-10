@@ -29,8 +29,7 @@ to connect with accel-limited moves. This stage decides WHERE and WHEN to hold;
 it does not generate motion.
 
 Example:
-    python stage2_segment.py data/pose_v2_22-32.json --coverage 200 \
-        -o data/segments_640.json
+    python stage2_segment.py data/pose_v2_22-32.json -o data/segments_c170.json
 """
 import argparse
 import json
@@ -251,7 +250,7 @@ def main():
     ap = argparse.ArgumentParser(description="Stage 2a: segment into static-camera holds")
     ap.add_argument("pose_json")
     ap.add_argument("-o", "--output", default="data/segments.json")
-    ap.add_argument("--coverage", type=float, default=200.0,
+    ap.add_argument("--coverage", type=float, default=170.0,
                     help="R: how far from the crop center the subject may sit and "
                          "still be framed (px). Segments hold while his range fits 2R")
     ap.add_argument("--coverage-y", type=float, default=80.0,
@@ -264,7 +263,7 @@ def main():
     ap.add_argument("--refine-iters", type=int, default=12,
                     help="fixed-point passes: refit the walks, cut them out of the "
                          "holds, re-centre the holds on what remains")
-    ap.add_argument("--pan-speed-frac", type=float, default=1.0,
+    ap.add_argument("--pan-speed-frac", type=float, default=0.75,
                     help="camera pan speed as a fraction of his fitted walking speed. "
                          "1.0 = match him exactly (he sits still in frame); <1 = pan "
                          "slower so he drifts across frame during the move. Only "

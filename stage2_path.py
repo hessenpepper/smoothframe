@@ -25,7 +25,7 @@ Two properties fall out for free:
 stepping, at the cost of a slightly longer blend.
 
 Example:
-    python stage2_path.py data/segments_640.json -o data/camerapath_seg.json
+    python stage2_path.py data/segments_c170.json -o data/camerapath_c170.json
 """
 import argparse
 import json
@@ -48,7 +48,7 @@ def main():
     ap = argparse.ArgumentParser(description="Stage 2b: segmentation -> camera path")
     ap.add_argument("segments_json")
     ap.add_argument("-o", "--output", default="data/camerapath_seg.json")
-    ap.add_argument("--blend-time", type=float, default=1.0,
+    ap.add_argument("--blend-time", type=float, default=2.0,
                     help="seconds to ease from a hold into the walk speed (and back). "
                          "Bounds acceleration at walk_speed/(blend_time*fps)")
     ap.add_argument("--jerk-limit", action="store_true",
