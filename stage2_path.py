@@ -67,14 +67,17 @@ def main():
     # Velocity profile: zero while holding, the fitted walk slope while walking.
     # Built for x from the fit; y has no fitted walk, so it ramps linearly over the
     # same window (vertical moves are small enough that the shape barely matters).
+    tgt_x = np.array([s["center"][0] for s in segs], float)
+    tgt_y = np.array([s["center"][1] for s in segs], float)
+    cxmin, cxmax = cw / 2.0, W - cw / 2.0
+    cymin, cymax = ch / 2.0, H - ch / 2.0
+
     vx = np.zeros(n)
     vy = np.zeros(n)
     fallbacks = 0
-    pans = []                        # [start, end, x_from, x_to, y_from, y_to, first, last]
+    pans = []                        # [start_frame, end_frame, from_hold, to_hold]
     for k, s in enumerate(segs[:-1]):
         tr = s.get("transit")
-        cy0, cy1 = s["center"][1], segs[k + 1]["center"][1]
-        cx0, cx1 = s["center"][0], segs[k + 1]["center"][0]
         if tr:
             a, z = tr["pan_start_frame"] - f0, tr["pan_end_frame"] - f0
         else:                       # no clean walk: ramp across the raw boundary
@@ -85,7 +88,7 @@ def main():
         a, z = max(0, min(a, n - 1)), max(1, min(z, n))
         if z <= a:
             z = a + 1
-        pans.append([a, z, cx0, cx1, cy0, cy1, k, k + 1])
+        pans.append([a, z, k, k + 1])
 
     # MERGE OVERLAPPING PAN WINDOWS. When a hold is shorter than the pans on
     # either side of it — which happens once the holds get short enough for the
@@ -103,26 +106,56 @@ def main():
         if merged and p[0] < merged[-1][1]:
             m = merged[-1]
             m[1] = max(m[1], p[1])      # extend the window
-            m[3], m[5] = p[3], p[5]     # ...to the LATER pan's destination
-            m[7] = p[7]
+            m[3] = p[3]                 # ...to the LATER pan's destination hold
         else:
             merged.append(list(p))
-    absorbed = sum(m[7] - m[6] - 1 for m in merged)
-
-    for a, z, cx0, cx1, cy0, cy1, _, _ in merged:
-        vx[a:z] = (cx1 - cx0) / (z - a)     # exact displacement over the window
-        vy[a:z] = (cy1 - cy0) / (z - a)
+    absorbed = sum(m[3] - m[2] - 1 for m in merged)
 
     blend = max(1, int(round(args.blend_time * fps)))
     passes = 2 if args.jerk_limit else 1
-    for _ in range(passes):
-        vx = box_smooth(vx, blend)
-        vy = box_smooth(vy, blend)
 
-    cx = segs[0]["center"][0] + np.cumsum(vx)
-    cy = segs[0]["center"][1] + np.cumsum(vy)
-    cx = np.clip(cx, cw / 2.0, W - cw / 2.0)
-    cy = np.clip(cy, ch / 2.0, H - ch / 2.0)
+    def integrate(tx, ty):
+        """Velocity profile -> path, for one set of hold targets."""
+        vx = np.zeros(n)
+        vy = np.zeros(n)
+        for a, z, i0, i1 in merged:
+            vx[a:z] = (tx[i1] - tx[i0]) / (z - a)   # exact displacement over the window
+            vy[a:z] = (ty[i1] - ty[i0]) / (z - a)
+        for _ in range(passes):
+            vx = box_smooth(vx, blend)
+            vy = box_smooth(vy, blend)
+        return tx[0] + np.cumsum(vx), ty[0] + np.cumsum(vy), vx, vy
+
+    # EDGE HANDLING: pull the targets in, do not clip the path. Hold centers are
+    # already inside the frame, but where a center sits ON the limit (he stands
+    # further left than a 640 crop can center, so it pins to cw/2) overlapping
+    # opposite-signed blends can carry the integrated path a pixel or so past it.
+    # Clipping that truncates the velocity in a single frame — a hard stop that
+    # nothing bounds, and the same bug as the reactive controller's position
+    # clamp (peak |a| 1.13 vs the 0.06 the blend implies, at frame 41905).
+    # Insetting the TARGETS instead keeps the trajectory smooth everywhere and
+    # costs only the overshoot distance in framing (~1px here). Converges in a
+    # couple of passes since each inset removes its own violation.
+    inset_lo = inset_hi = 0.0
+    inset_ylo = inset_yhi = 0.0
+    for _ in range(6):
+        tx = np.clip(tgt_x, cxmin + inset_lo, cxmax - inset_hi)
+        ty = np.clip(tgt_y, cymin + inset_ylo, cymax - inset_yhi)
+        cx, cy, vx, vy = integrate(tx, ty)
+        vlo, vhi = cxmin - cx.min(), cx.max() - cxmax
+        vylo, vyhi = cymin - cy.min(), cy.max() - cymax
+        if max(vlo, vhi, vylo, vyhi) <= 1e-6:
+            break
+        inset_lo += max(0.0, vlo); inset_hi += max(0.0, vhi)
+        inset_ylo += max(0.0, vylo); inset_yhi += max(0.0, vyhi)
+    max_inset = max(inset_lo, inset_hi, inset_ylo, inset_yhi)
+    # belt-and-braces only; after the loop this should be a no-op. If it is NOT,
+    # the inset failed to converge and the path is being truncated again — say so
+    # rather than shipping a silent hard stop.
+    clipped = int(np.count_nonzero((cx < cxmin - 1e-6) | (cx > cxmax + 1e-6)) +
+                  np.count_nonzero((cy < cymin - 1e-6) | (cy > cymax + 1e-6)))
+    cx = np.clip(cx, cxmin, cxmax)
+    cy = np.clip(cy, cymin, cymax)
 
     frames = np.arange(f0, f1)
     crops = []
@@ -138,14 +171,14 @@ def main():
     # did the blends leave each hold plateau intact? (they overlap on short holds)
     # Holds absorbed by a merge are excluded — the camera deliberately passes
     # through those without stopping, so measuring them as "error" is misleading.
-    absorbed_idx = {i for m in merged for i in range(m[6] + 1, m[7])}
+    absorbed_idx = {i for m in merged for i in range(m[2] + 1, m[3])}
     hold_err = [0.0]
     for k, s in enumerate(segs):
         if k in absorbed_idx:
             continue
         i0, i1 = s["start_frame"] - f0, s["end_frame"] - f0
         mid = (i0 + i1) // 2
-        hold_err.append(abs(cx[mid] - s["center"][0]))
+        hold_err.append(abs(cx[mid] - tx[k]))
 
     out = {
         "output": {"width": cw, "height": ch, "aspect": f"{cw}:{ch}"},
@@ -163,6 +196,7 @@ def main():
                     "peak_velocity": round(float(np.max(np.abs(v))), 3),
                     "peak_accel": round(float(np.max(np.abs(a))), 4),
                     "max_hold_error": round(float(max(hold_err)), 2),
+                    "edge_inset": round(float(max_inset), 2),
                     "pan_x_range": [int(cx.min()), int(cx.max())]},
         "frames": crops,
     }
@@ -178,6 +212,12 @@ def main():
           f"peak |a| {s['peak_accel']} px/frame^2")
     print(f"[path] worst hold-center error after blending: {s['max_hold_error']}px "
           f"(blends overlap when a hold is shorter than the blend)")
+    if clipped:
+        print(f"[path] WARNING: {clipped} frame(s) still needed clipping after the "
+              f"inset loop — expect an acceleration spike at the frame edge")
+    if max_inset > 0:
+        print(f"[path] edge inset {s['edge_inset']}px — a hold center sat on the frame "
+              f"limit; targets pulled in rather than clipping the path")
     if fallbacks:
         print(f"[path] {fallbacks} pan(s) had no fitted walk — ramped across the boundary")
     print(f"[path] wrote {args.output}")
