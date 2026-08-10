@@ -70,6 +70,7 @@ def main():
     vx = np.zeros(n)
     vy = np.zeros(n)
     fallbacks = 0
+    pans = []                        # [start, end, x_from, x_to, y_from, y_to, first, last]
     for k, s in enumerate(segs[:-1]):
         tr = s.get("transit")
         cy0, cy1 = s["center"][1], segs[k + 1]["center"][1]
@@ -84,6 +85,31 @@ def main():
         a, z = max(0, min(a, n - 1)), max(1, min(z, n))
         if z <= a:
             z = a + 1
+        pans.append([a, z, cx0, cx1, cy0, cy1, k, k + 1])
+
+    # MERGE OVERLAPPING PAN WINDOWS. When a hold is shorter than the pans on
+    # either side of it — which happens once the holds get short enough for the
+    # refinement to eat them whole — consecutive windows overlap. Writing them
+    # into the velocity profile independently would let the later one OVERWRITE
+    # the earlier one's frames, silently discarding that much displacement, and
+    # the camera then never arrives at the hold it was aiming for (68px short at
+    # frame 43000 on the coverage-100 run). Merging instead keeps one move that
+    # runs from the first hold's center to the last one's, so the displacement is
+    # whatever the segmentation asked for. The holds bridged over are ABSORBED —
+    # the camera passes through them without stopping, which is the honest
+    # outcome for a hold too short to stop at.
+    merged = []
+    for p in pans:
+        if merged and p[0] < merged[-1][1]:
+            m = merged[-1]
+            m[1] = max(m[1], p[1])      # extend the window
+            m[3], m[5] = p[3], p[5]     # ...to the LATER pan's destination
+            m[7] = p[7]
+        else:
+            merged.append(list(p))
+    absorbed = sum(m[7] - m[6] - 1 for m in merged)
+
+    for a, z, cx0, cx1, cy0, cy1, _, _ in merged:
         vx[a:z] = (cx1 - cx0) / (z - a)     # exact displacement over the window
         vy[a:z] = (cy1 - cy0) / (z - a)
 
@@ -110,8 +136,13 @@ def main():
     a = np.diff(v)
     moving = int(np.count_nonzero(np.abs(v) > 1e-6))
     # did the blends leave each hold plateau intact? (they overlap on short holds)
-    hold_err = []
-    for s in segs:
+    # Holds absorbed by a merge are excluded — the camera deliberately passes
+    # through those without stopping, so measuring them as "error" is misleading.
+    absorbed_idx = {i for m in merged for i in range(m[6] + 1, m[7])}
+    hold_err = [0.0]
+    for k, s in enumerate(segs):
+        if k in absorbed_idx:
+            continue
         i0, i1 = s["start_frame"] - f0, s["end_frame"] - f0
         mid = (i0 + i1) // 2
         hold_err.append(abs(cx[mid] - s["center"][0]))
@@ -124,7 +155,9 @@ def main():
                    "coverage": sg["params"]["coverage"],
                    "from_segments": os.path.basename(args.segments_json),
                    "start_frame": f0, "end_frame": f1},
-        "summary": {"frames": n, "holds": len(segs), "pans": max(len(segs) - 1, 0),
+        "summary": {"frames": n, "holds": len(segs), "pans": len(merged),
+                    "pans_before_merge": max(len(segs) - 1, 0),
+                    "holds_absorbed": int(absorbed),
                     "moving_frames": moving,
                     "moving_pct": round(100.0 * moving / max(n - 1, 1), 1),
                     "peak_velocity": round(float(np.max(np.abs(v))), 3),
@@ -138,6 +171,9 @@ def main():
     s = out["summary"]
     print(f"[path] {n} frames, {s['holds']} holds / {s['pans']} pans, "
           f"moving {s['moving_pct']}% of the time")
+    if absorbed:
+        print(f"[path] merged {s['pans_before_merge'] - s['pans']} overlapping pan "
+              f"window(s); {absorbed} hold(s) absorbed (too short to stop at)")
     print(f"[path] peak |v| {s['peak_velocity']} px/frame, "
           f"peak |a| {s['peak_accel']} px/frame^2")
     print(f"[path] worst hold-center error after blending: {s['max_hold_error']}px "
