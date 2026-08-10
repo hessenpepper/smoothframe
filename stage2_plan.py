@@ -79,8 +79,84 @@ def suppress_transients(target, band, max_frames):
     return out
 
 
-def plan_axis(target, center_min, center_max, deadzone, settle, max_speed,
-              max_accel, start):
+def regional_speed(target, window):
+    """Per-frame estimate of how fast the SUBJECT is moving in the region ahead.
+
+    For each frame, look forward `window` frames at the subject's own speed and
+    take a SPEED-WEIGHTED mean, sum(s^2)/sum(s) — an average that leans toward
+    the fast samples. A plain mean would be dragged to ~0 by the long stationary
+    stretches (median subject speed is 0.2 px/frame); a raw max would latch onto
+    single-frame detection jitter. This sits between: robust like an average,
+    but pulled up by the peak of the move, which is the pace the camera has to
+    match. Forward-looking is legitimate here — stage 2 is offline."""
+    s = np.abs(np.diff(target, prepend=target[0]))
+    s = np.nan_to_num(s, nan=0.0)
+    # full-mode convolution indexed from window-1 gives FORWARD sums:
+    # out[i] = sum(s[i : i+window])  (tail windows are naturally partial)
+    k = np.ones(window)
+    num = np.convolve(s * s, k, mode="full")[window - 1:]
+    den = np.convolve(s, k, mode="full")[window - 1:]
+    return np.divide(num, den, out=np.zeros_like(num), where=den > 1e-9)
+
+
+def lead_indices(speed, lead_distance, min_frames, max_frames):
+    """Per-frame look-ahead that holds the lead DISTANCE constant.
+
+    A fixed look-ahead TIME leads the subject by speed*time, so it over-leads
+    exactly when he is moving fastest — the moment with the least margin to
+    spare, which is what makes a fixed lookahead fall off a cliff (see the
+    56420-56570 sprint). Inverting it, lead_frames = distance / speed, gives a
+    short lead on a sprint and a long one on a slow drift: the anticipation is
+    large when it is safe and self-limits when it is not."""
+    lead = lead_distance / np.maximum(speed, 1e-3)
+    return np.clip(lead, min_frames, max_frames).astype(int)
+
+
+def auto_lookahead(d, frames, tx0, cw, solve, args, fps):
+    """Search the lead parameter in code instead of by hand.
+
+    Scores each candidate on the two things the hand sweep traded off:
+      CENTERING  mean |subject - crop center|   (lower is better -> the objective)
+      SAFETY     min head-box margin inside the crop  (a hard constraint)
+    Centering improves monotonically with lead right up until the camera starts
+    over-leading and the subject falls out of the BACK of the frame, so optimising
+    centering alone would happily walk off that cliff — hence the margin floor is
+    a constraint, not a weighted term. Returns (best_param, cx, cy)."""
+    from plot_regions import head_extents
+    head_l, head_r = head_extents(d, np.asarray(frames), args.max_bridge)
+
+    if args.adaptive_lookahead:      # lead distance, as a fraction of the deadzone
+        candidates = [0.2, 0.3, 0.4, 0.5, 0.6, 0.8, 1.0, 1.25, 1.5, 2.0]
+    else:                            # lead time in seconds
+        candidates = [0.0, 0.25, 0.5, 0.75, 1.0, 1.25, 1.5, 2.0, 2.5, 3.0]
+
+    print(f"[auto] searching {'lead-frac' if args.adaptive_lookahead else 'lookahead'} "
+          f"over {len(candidates)} candidates (margin floor {args.min_margin:g}px)")
+    results = []
+    for p in candidates:
+        cx, cy, caps = solve(p)
+        cam_l = cx - cw / 2.0
+        margin = np.nanmin(np.minimum(head_l - cam_l, cam_l + cw - head_r))
+        off = np.abs(tx0 - cx)
+        centering = float(np.nanmean(off))
+        ok = margin >= args.min_margin
+        results.append((p, centering, margin, ok, cx, cy, caps))
+        print(f"[auto]   {p:5.2f} -> centering {centering:6.1f}px  margin {margin:6.1f}px"
+              f"  {'ok' if ok else 'REJECT (margin)'}")
+
+    feasible = [r for r in results if r[3]]
+    if not feasible:
+        best = max(results, key=lambda r: r[2])     # nothing passes -> safest
+        print(f"[auto] WARNING: no candidate held {args.min_margin:g}px; "
+              f"falling back to the safest ({best[0]:.2f}, margin {best[2]:.0f}px)")
+    else:
+        best = min(feasible, key=lambda r: r[1])    # best centered among the safe
+    print(f"[auto] chose {best[0]:.2f} -> centering {best[1]:.1f}px, margin {best[2]:.0f}px")
+    return best[0], best[4], best[5], best[6]
+
+
+def plan_axis(target, center_min, center_max, deadzone, settle, caps,
+              ramp_frames, start):
     """Hysteresis follow with re-centering + SYMMETRIC acceleration limiting.
 
     Two thresholds: hold until the subject leaves the DEADZONE (outer trigger);
@@ -91,12 +167,21 @@ def plan_axis(target, center_min, center_max, deadzone, settle, max_speed,
     by at most `max_accel` per frame in EITHER direction, so the pan ramps up
     from rest exactly as gently as it ramps down to a stop (symmetric ease-in /
     ease-out). A stopping-distance velocity cap (v <= sqrt(2*a*error)) guarantees
-    it decelerates in time with no overshoot. Returns crop-center array."""
+    it decelerates in time with no overshoot.
+
+    `caps` is a PER-FRAME speed ceiling (px/frame). The value is sampled once, at
+    pan ONSET, and frozen for the whole pan — a mid-pan change would break the
+    symmetry of the trapezoid and invalidate the stopping-distance guarantee.
+    Acceleration is derived from it as cap/ramp_frames, so `smooth_time` stays
+    the invariant: a faster pan ramps harder but takes the SAME time to reach
+    cruise. Returns crop-center array."""
     n = len(target)
     center = np.empty(n)
     c = start
     v = 0.0
     moving = False
+    max_speed = float(caps[0])
+    max_accel = max_speed / ramp_frames
     for i in range(n):
         t = target[i]
         if np.isnan(t):
@@ -105,6 +190,8 @@ def plan_axis(target, center_min, center_max, deadzone, settle, max_speed,
             err = t - c
             if not moving and abs(err) > deadzone:
                 moving = True              # left the deadzone -> engage
+                max_speed = float(caps[i])          # freeze the pace for this pan
+                max_accel = max_speed / ramp_frames
             if moving:
                 goal = t                   # aim to CENTER the subject
                 if abs(err) <= settle:
@@ -113,13 +200,40 @@ def plan_axis(target, center_min, center_max, deadzone, settle, max_speed,
             else:
                 goal = c                   # holding inside deadzone
 
+        # NEVER aim where the crop cannot go. The subject can stand outside the
+        # reachable range (he reaches cx~300; a 640 crop bottoms out at 320), and
+        # aiming there means arriving at the frame edge at full speed only to be
+        # truncated by the position clamp below — a hard stop that bypasses the
+        # accel limit (peak |a| 1.39 vs the 0.19 limit, at frame ~41900).
+        # Clamping the GOAL instead turns the wall into an ordinary target: error
+        # shrinks to zero on approach, so the existing stopping-distance cap eases
+        # the camera into the edge under the same accel limit as any other stop.
+        goal = min(max(goal, center_min), center_max)
+
         error = goal - c
         if abs(error) < 1e-6:
             v_cap = 0.0
-        else:                              # fastest speed from which we can still stop in `error`
-            v_stop = math.sqrt(2.0 * max_accel * abs(error))
+        else:
+            # Fastest speed from which we can still stop within `error`, in DISCRETE
+            # frames. The continuous form sqrt(2*a*e) is self-consistent only for
+            # infinitesimal steps: taking a whole frame before re-evaluating drifts
+            # the velocity above the curve, and once above it the accel limit cannot
+            # recover — the camera then arrives hot and gets truncated. Summing the
+            # actual ramp v + (v-a) + ... + 0 = (v^2 + a*v)/(2a) and solving for v
+            # gives the exact discrete bound, so stops land on the goal.
+            a = max_accel
+            v_stop = (-a + math.sqrt(a * a + 8.0 * a * abs(error))) / 2.0
             v_cap = math.copysign(min(max_speed, v_stop), error)
         v = min(max(v_cap, v - max_accel), v + max_accel)   # symmetric accel clamp
+        # Never step PAST the goal. sqrt(2*a*err) is exact in continuous time, but
+        # in discrete frames the last step can carry further than the remaining
+        # error, and the accel limit cannot bleed the speed off fast enough to
+        # prevent it. Landing exactly on the goal costs a sub-pixel deceleration
+        # instead of the hard truncation the position clamp would apply.
+        if error > 0:
+            v = min(v, error)
+        elif error < 0:
+            v = max(v, error)
         c += v
         c = min(max(c, center_min), center_max)   # keep crop inside the frame
         center[i] = c
@@ -138,8 +252,21 @@ def main():
     ap.add_argument("--settle-frac", type=float, default=0.12,
                     help="once moving, pan until subject is within this fraction of the "
                          "deadzone from center (smaller = centers more tightly)")
-    ap.add_argument("--max-speed-x", type=float, default=8.0, help="px/frame max pan")
+    ap.add_argument("--max-speed-x", type=float, default=8.0,
+                    help="px/frame max pan (with --adaptive-speed this is the CEILING)")
     ap.add_argument("--max-speed-y", type=float, default=4.0)
+    ap.add_argument("--adaptive-speed", action="store_true",
+                    help="derive each pan's speed cap from how fast the SUBJECT is "
+                         "moving in that region, instead of one fixed cap")
+    ap.add_argument("--speed-gain", type=float, default=1.5,
+                    help="adaptive: cap = gain * regional subject speed. Must exceed 1 "
+                         "or the camera can never close the deadzone gap on a moving "
+                         "subject (it would only match his pace, never catch up)")
+    ap.add_argument("--speed-window", type=float, default=2.0,
+                    help="adaptive: seconds of subject motion ahead to average over")
+    ap.add_argument("--min-speed-frac", type=float, default=0.25,
+                    help="adaptive: floor on the cap, as a fraction of max-speed "
+                         "(keeps slow drifts from taking forever)")
     ap.add_argument("--smooth-time", type=float, default=0.4,
                     help="ease time (s) for the critically-damped pan (bigger = softer)")
     ap.add_argument("--presmooth", type=int, default=15, help="jitter pre-smooth window (frames)")
@@ -148,6 +275,25 @@ def main():
     ap.add_argument("--lookahead", type=float, default=0.3,
                     help="aim at where the subject will be this many seconds ahead "
                          "(offline anticipation: starts pans early + adds lead room; 0=off)")
+    ap.add_argument("--adaptive-lookahead", action="store_true",
+                    help="derive the lead per-frame from subject speed, holding the "
+                         "lead DISTANCE constant instead of the lead TIME — a fixed "
+                         "lead time over-leads exactly when the subject is fastest")
+    ap.add_argument("--lead-frac", type=float, default=0.6,
+                    help="adaptive-lookahead: target lead distance as a fraction of "
+                         "the deadzone (this is what --auto-lookahead searches)")
+    ap.add_argument("--min-lookahead", type=float, default=0.2,
+                    help="adaptive-lookahead: lower bound on the derived lead (s)")
+    ap.add_argument("--max-lookahead", type=float, default=3.0,
+                    help="adaptive-lookahead: upper bound on the derived lead (s)")
+    ap.add_argument("--auto-lookahead", action="store_true",
+                    help="search the lead parameter in code: plan a path for each "
+                         "candidate, keep the best-centred one that still holds "
+                         "--min-margin px of head margin. Searches --lead-frac when "
+                         "--adaptive-lookahead is on, else --lookahead seconds")
+    ap.add_argument("--min-margin", type=float, default=90.0,
+                    help="auto-lookahead: reject candidates whose min head margin "
+                         "falls below this (px). 90 is the playbook safe floor")
     ap.add_argument("--max-bridge", type=int, default=20, help="max gap to interpolate the aim")
     args = ap.parse_args()
 
@@ -165,35 +311,77 @@ def main():
     tx = centered_smooth(tx, args.presmooth)
     ty = centered_smooth(ty, args.presmooth)
 
-    # LOOK-AHEAD: aim at the future target so pans start early (offline anticipation).
-    lead = int(round(args.lookahead * fps))
-    if lead > 0:
-        idx = np.clip(np.arange(len(tx)) + lead, 0, len(tx) - 1)
-        tx = tx[idx]
-        ty = ty[idx]
-
+    tx0, ty0 = tx.copy(), ty.copy()          # UNSHIFTED aim = where he actually is
     cxmin, cxmax = cw / 2, W - cw / 2
     cymin, cymax = ch / 2, H - ch / 2
-    # start centered on the first known aim (clamped), else frame center
-    first = next((v for v in tx if not np.isnan(v)), W / 2)
-    firsty = next((v for v in ty if not np.isnan(v)), H / 2)
-    # accel limit derived from smooth_time = time (s) to ramp from 0 to max_speed.
-    # smaller smooth_time -> higher max_accel (snappier); symmetric on start & stop.
+    # accel limit derived from smooth_time = time (s) to ramp from 0 to the cap.
+    # smaller smooth_time -> higher accel (snappier); symmetric on start & stop.
     ramp_frames = max(1.0, args.smooth_time * fps)
-    accel_x = args.max_speed_x / ramp_frames
-    accel_y = args.max_speed_y / ramp_frames
-    cx = plan_axis(tx, cxmin, cxmax, args.deadzone_x, args.settle_frac * args.deadzone_x,
-                   args.max_speed_x, accel_x, min(max(first, cxmin), cxmax))
-    cy = plan_axis(ty, cymin, cymax, args.deadzone_y, args.settle_frac * args.deadzone_y,
-                   args.max_speed_y, accel_y, min(max(firsty, cymin), cymax))
+    sw = max(2, int(round(args.speed_window * fps)))
+    n = len(tx0)
 
+    def solve(lead_param):
+        """Plan both axes for one value of the lead parameter (seconds when the
+        lead is a fixed time, else lead-distance fraction of the deadzone)."""
+        # LOOK-AHEAD: aim at the FUTURE target so pans start early. The speed the
+        # cap is derived from is sampled at the SAME shifted index, so the pace
+        # matches the region actually being aimed at.
+        sx = regional_speed(tx0, sw)
+        sy = regional_speed(ty0, sw)
+        ar = np.arange(n)
+        if args.adaptive_lookahead:
+            lx = lead_indices(sx, lead_param * args.deadzone_x,
+                              args.min_lookahead * fps, args.max_lookahead * fps)
+            ly = lead_indices(sy, lead_param * args.deadzone_y,
+                              args.min_lookahead * fps, args.max_lookahead * fps)
+            ix = np.clip(ar + lx, 0, n - 1)
+            iy = np.clip(ar + ly, 0, n - 1)
+        else:
+            lead = int(round(lead_param * fps))
+            ix = iy = np.clip(ar + lead, 0, n - 1)
+        tx, ty = tx0[ix], ty0[iy]
+        sx, sy = sx[ix], sy[iy]
+
+        # SPEED CAP: either one fixed ceiling, or (adaptive) a cap that tracks how
+        # fast the subject himself is moving in each region — a camera operator pans
+        # at the pace of the thing he is following, not at some absolute rate.
+        if args.adaptive_speed:
+            caps_x = np.clip(args.speed_gain * sx,
+                             args.min_speed_frac * args.max_speed_x, args.max_speed_x)
+            caps_y = np.clip(args.speed_gain * sy,
+                             args.min_speed_frac * args.max_speed_y, args.max_speed_y)
+        else:
+            caps_x = np.full(n, args.max_speed_x)
+            caps_y = np.full(n, args.max_speed_y)
+
+        first = next((v for v in tx if not np.isnan(v)), W / 2)
+        firsty = next((v for v in ty if not np.isnan(v)), H / 2)
+        cx = plan_axis(tx, cxmin, cxmax, args.deadzone_x,
+                       args.settle_frac * args.deadzone_x, caps_x, ramp_frames,
+                       min(max(first, cxmin), cxmax))
+        cy = plan_axis(ty, cymin, cymax, args.deadzone_y,
+                       args.settle_frac * args.deadzone_y, caps_y, ramp_frames,
+                       min(max(firsty, cymin), cymax))
+        return cx, cy, caps_x
+
+    lead_param = args.lead_frac if args.adaptive_lookahead else args.lookahead
+    if args.auto_lookahead:
+        lead_param, cx, cy, caps_x = auto_lookahead(d, frames, tx0, cw, solve, args, fps)
+    else:
+        cx, cy, caps_x = solve(lead_param)
+
+    # `center` is the true sub-pixel camera position (what the controller solved);
+    # `crop` is that position quantized to the integer pixel rect stage 3 renders.
+    # Keep both: the float center is the honest motion signal for the velocity /
+    # acceleration diagnostics, which otherwise bottom out at the 1px quant floor.
     crops = []
     for i, f in enumerate(frames):
         x = int(round(cx[i] - cw / 2))
         y = int(round(cy[i] - ch / 2))
         x = min(max(x, 0), W - cw)
         y = min(max(y, 0), H - ch)
-        crops.append({"frame": int(f), "crop": [x, y, cw, ch]})
+        crops.append({"frame": int(f), "crop": [x, y, cw, ch],
+                      "center": [round(float(cx[i]), 4), round(float(cy[i]), 4)]})
 
     # how much did the camera actually move? (motion budget report)
     dxy = np.abs(np.diff(cx)) + np.abs(np.diff(cy))
@@ -206,9 +394,18 @@ def main():
                    "deadzone_x": args.deadzone_x, "deadzone_y": args.deadzone_y,
                    "settle_frac": args.settle_frac,
                    "max_speed_x": args.max_speed_x, "max_speed_y": args.max_speed_y,
+                   "adaptive_speed": args.adaptive_speed,
+                   "speed_gain": args.speed_gain, "speed_window": args.speed_window,
+                   "min_speed_frac": args.min_speed_frac,
                    "smooth_time": args.smooth_time,
                    "suppress_transients": args.suppress_transients,
                    "lookahead": args.lookahead,
+                   "adaptive_lookahead": args.adaptive_lookahead,
+                   "lead_frac": lead_param if args.adaptive_lookahead else args.lead_frac,
+                   "min_lookahead": args.min_lookahead,
+                   "max_lookahead": args.max_lookahead,
+                   "auto_lookahead": args.auto_lookahead,
+                   "lead_param_used": lead_param,
                    "presmooth": args.presmooth, "max_bridge": args.max_bridge,
                    "start_frame": int(frames[0]), "end_frame": int(frames[-1]) + 1},
         "summary": {"frames": len(frames),
@@ -221,6 +418,13 @@ def main():
     json.dump(out, open(args.output, "w"))
     print(f"[stage2] {len(frames)} frames, camera moving {out['summary']['moving_pct']}% "
           f"of the time, pan-x range {out['summary']['pan_x_range']}")
+    if args.adaptive_speed:
+        vx = np.abs(np.diff(cx))
+        used = vx[vx > 1e-9]
+        print(f"[stage2] adaptive speed (gain {args.speed_gain}, window "
+              f"{args.speed_window}s, floor {args.min_speed_frac:g}*max): "
+              f"cap ranged {caps_x.min():.2f}-{caps_x.max():.2f} px/frame "
+              f"(ceiling {args.max_speed_x}); actual peak |v| {used.max():.2f}")
     print(f"[stage2] wrote {args.output}")
 
 

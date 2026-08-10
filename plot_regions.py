@@ -34,21 +34,12 @@ def interp_gap(frames, obs_f, obs_v, max_bridge):
     return out
 
 
-def main():
-    ap = argparse.ArgumentParser(description="Shaded camera vs head-box x-extent regions")
-    ap.add_argument("pose_json")
-    ap.add_argument("camerapath_json")
-    ap.add_argument("-o", "--output", default="data/regions_x.png")
-    ap.add_argument("--max-bridge", type=int, default=20)
-    args = ap.parse_args()
-
-    d = json.load(open(args.pose_json))
-    fps = d["video"]["fps"]
-    W = d["video"]["width"]
+def head_extents(d, frames, max_bridge=20):
+    """Instructor head_box left/right x edges on `frames` (NaN where unknown).
+    Shared with stage 2's auto-tuner, which scores candidate paths on the margin
+    these edges leave inside the crop."""
     _, stage, _ = classify_tracks(d)
     stage = set(stage)
-
-    # instructor head_box left/right edges per sampled frame (largest head_box)
     of, ol, orr = [], [], []
     for f in d["frames"]:
         best = None
@@ -61,6 +52,21 @@ def main():
         if best is not None:
             of.append(f["frame"]); ol.append(best[0][0]); orr.append(best[0][2])
     of = np.array(of)
+    return (interp_gap(frames, of, np.array(ol, float), max_bridge),
+            interp_gap(frames, of, np.array(orr, float), max_bridge))
+
+
+def main():
+    ap = argparse.ArgumentParser(description="Shaded camera vs head-box x-extent regions")
+    ap.add_argument("pose_json")
+    ap.add_argument("camerapath_json")
+    ap.add_argument("-o", "--output", default="data/regions_x.png")
+    ap.add_argument("--max-bridge", type=int, default=20)
+    args = ap.parse_args()
+
+    d = json.load(open(args.pose_json))
+    fps = d["video"]["fps"]
+    W = d["video"]["width"]
 
     cp = json.load(open(args.camerapath_json))
     cw = cp["output"]["width"]
@@ -69,8 +75,7 @@ def main():
     cam_l = np.array([cmap[f][0] for f in frames], float)
     cam_r = cam_l + cw
 
-    head_l = interp_gap(frames, of, np.array(ol, float), args.max_bridge)
-    head_r = interp_gap(frames, of, np.array(orr, float), args.max_bridge)
+    head_l, head_r = head_extents(d, frames, args.max_bridge)
 
     # margin: how far the head edges sit inside the camera frame (min of the two sides)
     margin = np.minimum(head_l - cam_l, cam_r - head_r)
