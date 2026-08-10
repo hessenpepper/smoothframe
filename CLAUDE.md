@@ -34,7 +34,7 @@ seconds without touching video or GPU.
 still here, but it chases the subject and therefore makes pans it did not need.
 The current approach (`stage2_segment.py` + `stage2_path.py`) instead SOLVES for
 where the camera should sit — see "Stage 2 (current)" below. On the working set it
-cuts 23 pans to 9. Keep `stage2_plan.py` for comparison renders; its tuning
+cuts 23 pans to 10. Keep `stage2_plan.py` for comparison renders; its tuning
 learnings are still documented (they explain why the segmenter is shaped as it is).
 
 ## Environment
@@ -154,6 +154,13 @@ or furniture/semantic detection (chairs=audience, whiteboard/podium=stage).
   - `pose_v1_first5.json` (v1 0–5min) — the fragmentation test case (7 track ids).
   - `pose_5min.json` (v1 5–10min) — used for the scene_map stage/audience demo.
 - **Segmentation pipeline (CURRENT)** — regenerate with the config above:
+  - **`segments_c170.json` / `camerapath_c170.json` / `eptz_c170_10min.mp4`** —
+    THE DEFAULT CONFIG render. `regions_c170.png`, `accel_c170.png` = diagnostics.
+  - **`coverage_sweep.png`** — the R=100..300 sweep graph (learning S9).
+  - Coverage A/Bs, all at k=0.75 / blend 2s so coverage is the only variable:
+    `eptz_c100_10min.mp4` (R=100, 25 pans, tight), `eptz_c150_10min.mp4` (R=150),
+    `eptz_k075_blend2_10min.mp4` (R=200). Plus `segments_c100/c150.json`,
+    `camerapath_c100/c150.json`, `accel_c100_fixed.png`, `accel_c150.png`.
   - `segments_k05.json` / `camerapath_k05.json` / **`eptz_k05_10min.mp4`** — the
     current render (k=0.5). `regions_k05.png` = its margin check.
   - `segments_640.json` / `camerapath_seg.json` / `eptz_segmented_10min.mp4` —
@@ -199,17 +206,29 @@ any you need with the scripts (they're fast — stage 2 is seconds).
 ## Stage 2 (CURRENT) — segmentation pipeline
 Do not tune this like the reactive controller. There is almost nothing to tune:
 the pan speed, the pan timing and the acceleration are all MEASURED from the
-subject, not chosen. **CURRENT CONFIG (640×360)** → `eptz_k05_10min.mp4`:
+subject, not chosen. **The defaults ARE the config** — bare commands reproduce
+`eptz_c170_10min.mp4` exactly:
 ```
-python stage2_segment.py data/pose_v2_22-32.json --pan-speed-frac 0.5 \
-  -o data/segments_k05.json
-python stage2_path.py data/segments_k05.json -o data/camerapath_k05.json
+python stage2_segment.py data/pose_v2_22-32.json -o data/segments_c170.json
+python stage2_path.py data/segments_c170.json -o data/camerapath_c170.json
 ```
-Result: **9 pans** (reactive: 23), camera static 85% of the time, peak |v| 2.43
-px/frame, peak |a| 0.081 px/frame², min head margin 93px, mean |subject−center|
-64px. `--pan-speed-frac 1.0` is the same path with pans at his full walking speed
-(peak |v| 4.84, |a| 0.162, margin 91px) — 0.5 vs 1.0 is a LOOK decision, not a
-quality one; the numbers barely differ (see learning S5).
+i.e. `--coverage 170`, `--pan-speed-frac 0.75`, `--blend-time 2.0`.
+Result: **10 pans** (reactive controller: 23), camera static ~89% of the time,
+peak |v| 3.64 px/frame, peak |a| 0.061 px/frame², **min head margin 112px**,
+mean |subject−camera| 63px, hold-center error 0.0px.
+Hold durations (s): 40, 29, 0, 30, 0, 28, 89, 160, 75, 38, 10, 14, 35 — the two
+zeros are absorbed (learning S9).
+
+**Why these three numbers** (all from the R=100..300 sweep, learning S9):
+- `--coverage 170` — best value on the curve: one more pan than R=200 buys 21px
+  of margin (90.8→112) for no change in offset, accel or % moving. R=200 is the
+  max-safety limit and the only R with zero degenerate holds; past 210 the margin
+  falls off a cliff to NEGATIVE (head clipped) by R=290.
+- `--pan-speed-frac 0.75` — pans at 3/4 his walking speed. LOOK decision, not a
+  quality one: 0.5 and 1.0 measure nearly the same (learning S5). Still open.
+- `--blend-time 2.0` — halves peak accel vs 1.0s at no framing cost. `k` and
+  `blend_time` are independent: k sets cruise speed, blend sets how gently it
+  gets there.
 
 ### How it works
 1. **Segment** (`segment_axis`) — a hold `[i,j)` is coverable by ONE static center
@@ -283,6 +302,32 @@ S8. **Known rough edges on the working set:** hold 1's center pins to 320.0 = th
    carry the worst transit offsets (148px, 107px); `speed_frac=0.25` and
    `min_speed=0.3` in `fit_transit` are hard-coded — the 0.3 px/frame floor is the
    value most likely to need changing in a room where he moves more slowly.
+
+S9. **The coverage sweep (R=100..300 by 10, k=0.75, blend 2s) — R=200 is a wall.**
+   Three metrics break within two steps of it, and margin then falls off a cliff:
+   ```
+   R    pans  offset  margin  moving   absorbed holds
+   100   25    38.0   103.8   25.2%    10
+   130   14    54.9   151.6   15.2%     4
+   150   13    62.3   127.3   14.4%     3
+   170   10    63.3   112.1   11.4%     2   <- DEFAULT (best value)
+   180    9    63.3   102.1   11.0%     2
+   200    9    63.2    90.8   11.1%     0   <- max safety, only R with 0 absorbed
+   210    8    70.8    75.1    9.1%     0
+   220    8    96.7    60.9    8.5%     0   <- offset jumps 63->97
+   290    5    95.5    -2.2    5.2%     0   <- HEAD CLIPPED
+   ```
+   Past 210 you buy nothing: one fewer pan for 33px of offset and 30px of margin.
+   Below 200 the pan count is the only thing that really moves — offset improves
+   steadily but margin is NOISY (168.7 at R=110, 126.5 at R=120) because it is a
+   MINIMUM over the whole clip, decided by one worst frame that jumps around.
+   Do not read small margin differences as signal.
+   **The degenerate-hold band is the constraint the metrics miss**: from R=100 to
+   190 the segmenter emits holds too short to stop at (15 at R=100, 2 at R=170,
+   1 at R=190); only R=200 hits zero. R=170's "10 pans" is really 10 moves, two
+   of which are compound (a hold absorbed mid-move). Sweep reproduces in ~8s:
+   `scratchpad/sweepR.py` pattern — plan both stages per R, score margin with
+   `plot_regions.head_extents`. Graph: `data/coverage_sweep.png`.
 
 ## Status & next steps
 - [x] Stage 1 (detect) — built, dedup-tuned (conf/iou/IoMin).
