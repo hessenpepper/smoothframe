@@ -131,8 +131,8 @@ def main():
     # further left than a 640 crop can center, so it pins to cw/2) overlapping
     # opposite-signed blends can carry the integrated path a pixel or so past it.
     # Clipping that truncates the velocity in a single frame — a hard stop that
-    # nothing bounds, and the same bug as the reactive controller's position
-    # clamp (peak |a| 1.13 vs the 0.06 the blend implies, at frame 41905).
+    # clamp -- bounding position while leaving velocity untouched (peak |a| 1.13
+    # vs the 0.06 the blend implies, at frame 41905).
     # Insetting the TARGETS instead keeps the trajectory smooth everywhere and
     # costs only the overshoot distance in framing (~1px here). Converges in a
     # couple of passes since each inset removes its own violation.

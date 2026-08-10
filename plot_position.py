@@ -3,7 +3,7 @@
 Plot the camera crop's horizontal center position (x) over time.
 
 Example:
-    python plot_position.py data/camerapath_640_final.json -o data/position_x.png
+    python plot_position.py data/camerapath_c170.json -o data/position_x.png
 """
 import argparse
 import json

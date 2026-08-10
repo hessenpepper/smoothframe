@@ -2,11 +2,10 @@
 """
 Stage 2a — segment the timeline into static-camera HOLDS.
 
-The reactive controller in stage2_plan.py decides where to point by chasing the
-subject: it centers him, waits for him to leave a deadzone, then pans. That
-produces pans it did not need — the very first one exists only because the
-camera was initialised on his first-frame position, when a center 126px away
-would have covered the next 73 seconds without moving at all.
+A camera that CHASES the subject — centre him, wait for him to stray, pan —
+makes pans it did not need. The first one exists only because the camera started
+on his first-frame position, when a centre 126px away would have covered the
+next 73 seconds without moving at all.
 
 This stage asks the offline question instead: over the WHOLE timeline, what is
 the smallest set of static camera positions that keeps the subject framed? A
@@ -38,7 +37,58 @@ import os
 import numpy as np
 
 from plot_target import interpolated_target
-from stage2_plan import centered_smooth, suppress_transients
+
+
+def centered_smooth(a, window):
+    """Zero-lag moving average that ignores NaNs (offline, so no phase lag)."""
+    if window <= 1:
+        return a.copy()
+    mask = ~np.isnan(a)
+    filled = np.where(mask, a, 0.0)
+    k = np.ones(window)
+    num = np.convolve(filled, k, mode="same")
+    den = np.convolve(mask.astype(float), k, mode="same")
+    out = np.divide(num, den, out=np.full_like(a, np.nan), where=den > 0)
+    return out
+
+
+def suppress_transients(target, band, max_frames):
+    """Look-ahead hold-through: flatten brief excursions that LEAVE the hold
+    band and RETURN to it within max_frames — a live camera must chase these,
+    but offline we can see they reverse, so we hold (like a human operator who
+    ignores a presenter stepping aside for a moment). Sustained moves (departure
+    that persists past max_frames) and permanent relocations are kept."""
+    if max_frames <= 0:
+        return target
+    n = len(target)
+    out = np.array(target, dtype=float)
+    finite = np.where(~np.isnan(target))[0]
+    if len(finite) == 0:
+        return out
+    baseline = target[finite[0]]
+    i = 0
+    while i < n:
+        t = target[i]
+        if np.isnan(t):
+            out[i] = baseline
+            i += 1
+        elif abs(t - baseline) <= band:
+            baseline = t                       # inside band -> track slow drift
+            out[i] = t
+            i += 1
+        else:
+            j = i                              # scan the excursion until it returns
+            while j < n and (np.isnan(target[j]) or abs(target[j] - baseline) > band):
+                j += 1
+            if j < n and (j - i) <= max_frames:
+                out[i:j] = baseline            # transient round-trip -> hold
+            else:
+                for k in range(i, j):          # sustained/permanent -> keep, re-baseline
+                    if not np.isnan(target[k]):
+                        out[k] = target[k]
+                        baseline = target[k]
+            i = j
+    return out
 
 
 def segment_axis(x, R, pan_frames):
@@ -48,7 +98,7 @@ def segment_axis(x, R, pan_frames):
     [hold_end, next_i) before the next hold begins. The pan is carved out of the
     END of the hold, not added after it: coverage by this hold fails at frame
     `next_i`, so the move has to be FINISHED by then, which means starting it
-    early. Panning only once he has already left is the reactive behaviour this
+    early. Panning only once he has already left is the chasing behaviour this
     stage exists to avoid.
 
     Carving the pan out also buys centering accuracy for free. The band of

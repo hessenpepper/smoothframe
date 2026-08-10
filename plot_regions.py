@@ -8,7 +8,7 @@ If the orange head band ever pokes outside the blue camera band, the head is
 being cut off — so this plot reads as a containment / margin check.
 
 Example:
-    python plot_regions.py data/pose_v2_22-32.json data/camerapath_640b.json \
+    python plot_regions.py data/pose_v2_22-32.json data/camerapath_c170.json \
         -o data/regions_x.png
 """
 import argparse

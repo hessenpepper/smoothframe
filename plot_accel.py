@@ -2,12 +2,13 @@
 """
 Plot the camera's horizontal velocity and acceleration over time (panning / x).
 
-Camera center x -> velocity (px/frame) -> acceleration (px/frame^2). The speed
-clamp bounds velocity, but nothing yet bounds ACCELERATION, so pan starts/stops
-show up as accel spikes = the jerk an easing/accel-limit would smooth out.
+Camera center x -> velocity (px/frame) -> acceleration (px/frame^2). Stage 2b
+bounds acceleration by construction (walk_speed/blend_frames), so anything above
+that limit in the accel panel is a bug — an edge clamp or a target jump — rather
+than something to tune.
 
 Example:
-    python plot_accel.py data/camerapath_640b.json -o data/accel_x.png
+    python plot_accel.py data/camerapath_c170.json -o data/accel_x.png
 """
 import argparse
 import json
@@ -45,7 +46,6 @@ def main():
     acc = np.diff(vel)                    # px/frame^2
     fv = frames[1:]
     fa = frames[2:]
-    max_speed = cp["params"].get("max_speed_x")
 
     lo, hi = frames[0], frames[-1]
     if args.start_frame is not None:
@@ -80,26 +80,17 @@ def main():
     fig, axes = plt.subplots(npanel, 1, figsize=(13, 3.2 * npanel), sharex=True)
     if aim is not None:
         ax0, ax1, ax2 = axes
-        # Which band to shade depends on which stage 2 made the path. The segmenter
-        # has a COVERAGE radius (how far he may sit from center and still be framed
-        # — a guarantee the holds are solved against); the reactive controller has a
-        # DEADZONE (how far he may stray before a pan is triggered). They look alike
-        # on the plot but mean opposite things: one is an outcome, one is a trigger.
+        # COVERAGE radius: how far he may sit from center and still be framed.
+        # It is the guarantee each hold was solved against, so the grey trace
+        # riding a band edge is exactly where an extra pan would come from.
         band = cp["params"].get("coverage")
-        if band:
-            band_label, subtitle = "coverage", (
-                "Subject vs camera  — each hold is solved so he stays inside the "
-                "coverage band; the camera moves only between holds")
-        else:
-            band = cp["params"].get("deadzone_x")
-            band_label, subtitle = "deadzone", (
-                "Subject vs camera  — camera holds while the instructor stays "
-                "in the deadzone, then pans to re-center")
+        subtitle = ("Subject vs camera  — each hold is solved so he stays inside the "
+                    "coverage band; the camera moves only between holds")
         ax0.plot(aim[0], aim[1], color="#888", lw=1.0, label="instructor (head_box cx)")
         ax0.plot(frames, cx, color="#37c", lw=1.6, label="camera center")
         if band:
             ax0.fill_between(frames, cx - band, cx + band, color="#37c",
-                             alpha=0.12, lw=0, label=f"{band_label} ±{band:g}px")
+                             alpha=0.12, lw=0, label=f"coverage ±{band:g}px")
         ax0.set_ylabel("x position (px)")
         ax0.grid(True, alpha=0.3)
         ax0.legend(loc="upper right", fontsize=8, ncol=3)
@@ -108,10 +99,6 @@ def main():
         ax1, ax2 = axes
 
     ax1.plot(fv, vel, color="#37c", lw=1.0)
-    if max_speed:
-        ax1.axhline(max_speed, color="#999", ls="--", lw=0.8)
-        ax1.axhline(-max_speed, color="#999", ls="--", lw=0.8, label=f"speed clamp ±{max_speed}")
-        ax1.legend(loc="upper right", fontsize=9)
     ax1.set_ylabel("velocity (px/frame)")
     ax1.grid(True, alpha=0.3)
     ax1.set_title(f"Camera pan velocity  (peak |v| = {np.max(np.abs(vel)):.1f} px/frame)",

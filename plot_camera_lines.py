@@ -4,7 +4,7 @@ Plot three x-position lines over time: camera crop LEFT edge, camera crop
 RIGHT edge, and the instructor's aim-point (head_box center).
 
 Example:
-    python plot_camera_lines.py data/pose_v2_22-32.json data/camerapath_640_final.json \
+    python plot_camera_lines.py data/pose_v2_22-32.json data/camerapath_c170.json \
         -o data/camera_lines.png
 """
 import argparse
@@ -14,7 +14,7 @@ import os
 import numpy as np
 
 from scene_map import classify_tracks
-from stage2_plan import centered_smooth
+from stage2_segment import centered_smooth
 
 
 def interp_gap(frames, obs_f, obs_v, max_bridge):

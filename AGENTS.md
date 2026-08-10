@@ -14,7 +14,7 @@ pan-tilt-zoom) done in software.
    Don't re-run detection to "see the data" — the JSONs in `data/` are cached.
 3. Don't re-extract or re-probe the source videos; their metadata is below.
 
-## Three-stage architecture (offline, look-ahead by design)
+## Three-stage architecture (offline by design)
 The whole approach is **offline batch**, which is the core advantage: stage 2
 has the *entire* detection timeline, so it can anticipate movement and make
 decisions a live system never could (ignore a walk-through before it happens,
@@ -22,8 +22,8 @@ stitch a fragmented subject, ease into a reveal).
 
 ```
 Stage 1   video -> detections JSON   (detect people + pose signals)          [BUILT]
-Stage 2a  JSON  -> segments JSON     (static HOLDS + fitted walks between)   [BUILT] <- CURRENT
-Stage 2b  segs  -> camerapath JSON   (round the corners into a path)         [BUILT] <- CURRENT
+Stage 2a  JSON  -> segments JSON     (static HOLDS + fitted walks between)   [BUILT]
+Stage 2b  segs  -> camerapath JSON   (round the corners into a path)         [BUILT]
 Stage 3   path + video -> output.mp4 (crop + encode + remux audio)   [WORKS; not yet a script]
 ```
 Design principle: **stage 1 records signals and makes NO decisions**; all
@@ -31,13 +31,10 @@ intelligence (who to frame, how to move) lives in stage 2. The JSON between
 stages is inspectable/cacheable so stage 2 (the part we tune most) re-runs in
 seconds without touching video or GPU.
 
-**Stage 2 was rewritten.** The original `stage2_plan.py` is a REACTIVE controller
-(deadzone → hysteresis → accel-limited follow → look-ahead); it still works and is
-still here, but it chases the subject and therefore makes pans it did not need.
-The current approach (`stage2_segment.py` + `stage2_path.py`) instead SOLVES for
-where the camera should sit — see "Stage 2 (current)" below. On the working set it
-cuts 23 pans to 10. Keep `stage2_plan.py` for comparison renders; its tuning
-learnings are still documented (they explain why the segmenter is shaped as it is).
+**Stage 2 does not chase the subject** — it SOLVES for where the camera should
+sit. Rather than following an aim point and reacting when it strays, stage 2a
+finds the smallest set of static positions that keep him framed for the whole
+timeline, and stage 2b connects them. See "Stage 2" below.
 
 ## Environment
 - **venv on system Python 3.9.6** at `./venv/` — created with `/usr/bin/python3`.
@@ -83,38 +80,20 @@ learnings are still documented (they explain why the segmenter is shaped as it i
   Its **`interpolated_target(d)`** → per-frame (cx,cy) aim is a STAGE-2 primitive.
 - **headbox_clip.py** — clip showing ONLY the instructor head_box, position
   interpolated across undetected frames (raw, no smoothing).
-- **stage2_segment.py** — **STAGE 2a (current)**: pose JSON → `segments.json`.
-  Static holds + the fitted walk between each pair. See "Stage 2 (current)".
-- **stage2_path.py** — **STAGE 2b (current)**: segments → `camerapath.json` by
+- **stage2_segment.py** — **STAGE 2a**: pose JSON → `segments.json`.
+  Static holds + the fitted walk between each pair. See "Stage 2".
+- **stage2_path.py** — **STAGE 2b**: segments → `camerapath.json` by
   rounding the corners of the piecewise-linear path. `--blend-time`, `--jerk-limit`.
 - **plot_segments.py** — segmentation diagnostic: holds + coverage bands + the
   fitted walk lines with their crossing points, subject path on top.
-  `--camerapath` overlays a reactive path for comparison.
-- **stage2_plan.py** — STAGE 2, PREVIOUS (reactive): aim path → `camerapath.json`.
-  Virtual-operator model: zero-lag pre-smooth → transient-suppression →
-  **hysteresis follow with RE-CENTERING** (trigger when subject leaves the
-  DEADZONE; once moving, pan until subject is within `settle_frac`*deadzone of
-  CENTER, not just to the deadzone edge — avoids edge-chatter/micro-pans as the
-  subject turns) → **acceleration-limited trapezoidal** follow: velocity may
-  change by at most max_accel/frame in EITHER direction (symmetric ease-in ==
-  ease-out, so pan ONSETS are as soft as stops), + stopping-distance velocity cap
-  (v <= sqrt(2*a*err)) for no overshoot. `--smooth-time` = ramp time 0->max_speed
-  (derives max_accel = max_speed/(smooth_time*fps)); `--max-speed` caps cruise.
-  (Was SmoothDamp, which accelerated hardest at the START — replaced for symmetry.)
-  **LOOK-AHEAD** (`--lookahead` s, offline anticipation): aims at the target
-  `lookahead`s in the FUTURE (time-shift of the smoothed aim), so pans start
-  EARLY and the subject gets lead room in the direction of travel. Big win —
-  camera is already moving when a fast walk happens, so the subject never drifts
-  to the edge: min margin 122→163px at just 0.3s (plateaus after); worst-case
-  head offset during walks 112→90px. Lets us keep soft symmetric motion AND
-  regain margin. Fixed crop (default 1280x720). Reports % moving + pan range.
+  `--camerapath` overlays any camerapath for comparison.
 - **plot_accel.py** — camera velocity + acceleration (x) from a camerapath;
   reports peak |v| and peak |a|. Smoothness diagnostic (run before/after tuning).
   Reads the float `center` when present (see stage 2) — the int `crop` quantizes
   accel to a fake 1px floor. `--start-frame/--nframes` zooms a window
   (derivatives are taken on the FULL path first, so edges are real).
   `--pose <pose.json>` adds a top panel: instructor head_box cx vs camera center
-  with the deadzone band shaded — the plot that shows *why* each pan fired.
+  with the coverage band shaded — the plot that shows *why* each pan fired.
   Busiest window in the working set: **`--start-frame 51300 --nframes 900`**.
 - **plot_regions.py** — two shaded x-extent bands (camera frame vs head_box)
   = containment/margin check; prints min head margin, flags HEAD CLIPPED.
@@ -177,17 +156,6 @@ or furniture/semantic detection (chairs=audience, whiteboard/podium=stage).
     0.91 px/f), `transition3_seg.mp4` (k=1.0), `transition3_k075.mp4`,
     `transition3_k05.mp4`; `pan7_walk.mp4` vs `pan7_seg.mp4` (the `--pan-span
     walk` failure case).
-- **`camerapath_640_final.json`** — the fixed-speed tuned REACTIVE camera path.
-- **`camerapath_640_adaptive.json`** — adaptive-speed path (gain 1.0, lookahead
-  1.5). Calmer: peak |a| 0.095 vs 0.200, margin 110 vs 101px. Not yet rendered.
-- **`camerapath_640_auto.json`** — adaptive speed + adaptive lead distance, lead
-  chosen by `--auto-lookahead` (picked frac 1.0). Margin 103px, best sprint
-  worst-case. Regenerate with the command in learning 10.
-- **`regions_adaptive.png`, `accel_zoom_adaptive.png`, `regions_auto.png`,
-  `accel_sprint_auto.png`, `accel_sprint_fixed.png`** — diagnostics for the above
-  (the two `sprint` plots are the 56300+ over-lead comparison).
-- **`eptz_full_10min_final.mp4`** — the final render (640×360 + audio, matches
-  the tuned config).
 - **`regions_final.png`, `accel_final.png`** — live diagnostics for the current
   config (regenerate with plot_regions.py / plot_accel.py after any change).
 - **`scene_map.png`, `scene_regions.json`** — stage vs audience analysis reference.
@@ -205,8 +173,8 @@ any you need with the scripts (they're fast — stage 2 is seconds).
   the gaps. `detect_every=5` is the working default.
 - Boxes are absolute pixel `[x1,y1,x2,y2]` ints; `conf`/`face_score` rounded.
 
-## Stage 2 (CURRENT) — segmentation pipeline
-Do not tune this like the reactive controller. There is almost nothing to tune:
+## Stage 2 — segmentation pipeline
+There is almost nothing to tune here:
 the pan speed, the pan timing and the acceleration are all MEASURED from the
 subject, not chosen. **The defaults ARE the config** — bare commands reproduce
 `eptz_c170_10min.mp4` exactly:
@@ -215,7 +183,7 @@ python stage2_segment.py data/pose_v2_22-32.json -o data/segments_c170.json
 python stage2_path.py data/segments_c170.json -o data/camerapath_c170.json
 ```
 i.e. `--coverage 170`, `--pan-speed-frac 0.75`, `--blend-time 2.0`.
-Result: **10 pans** (reactive controller: 23), camera static ~89% of the time,
+Result: **10 pans**, camera static ~89% of the time,
 peak |v| 3.64 px/frame, peak |a| 0.061 px/frame², **min head margin 112px**,
 mean |subject−camera| 63px, hold-center error 0.0px.
 Hold durations (s): 40, 29, 0, 30, 0, 28, 89, 160, 75, 38, 10, 14, 35 — the two
@@ -279,7 +247,7 @@ S4. **Scheduling the pan off the coverage BOUNDARY is wrong** — that is when t
    out of the hold end (`--pan-time`) made things monotonically WORSE the longer
    the window (transit offset 207→281px as pan-time went 1→4s): a longer window
    starts earlier, so the camera leaves while he is still behind it. Same over-lead
-   failure as the look-ahead cliff (learning 8). `--pan-time` is now default 0 and
+   over-lead failure. `--pan-time` is now default 0 and
    effectively dead; the fitted crossings schedule the pans.
 S5. **`--pan-speed-frac` is nearly free down to 0.5.** Worst transit offset:
    k=1.0 → 148px, 0.75 → 152px, 0.5 → 150px, **0.35 → 192px** (breaks). Peak |v|
@@ -292,9 +260,9 @@ S6. **`--pan-span walk` (bracket his walk exactly, ignore speed) does NOT give a
    pans (pan 4 crawls at 0.29 px/f; pan 7 whips at 5.89, faster than he walks and
    the fastest motion in the path). Worst transit offset 148→184px. Use
    `--pan-speed-frac` instead: it holds the ratio to 0.48–0.50 across all 9.
-S7. **What is NOT a parameter any more:** deadzone, settle, max-speed, smooth-time,
-   look-ahead (+ all the adaptive/auto machinery), speed-gain. ~16 knobs gone. The
-   remaining real ones are `--coverage` (the one creative decision: pan count vs
+S7. **Almost nothing is a free parameter.** Pan speed, pan timing and
+   acceleration are all MEASURED from the subject rather than chosen. The real
+   knobs are `--coverage` (the one creative decision: pan count vs
    framing tightness — 9 pans at R=200, 25 at R=120) and `--blend-time`. Watch
    that `--coverage` now carries weight several knobs used to share, so sanity-
    check it per room. `--presmooth`/`--suppress-transients` are hand-tuned holdovers.
@@ -336,206 +304,18 @@ S9. **The coverage sweep (R=100..300 by 10, k=0.75, blend 2s) — R=200 is a wal
 - [x] Stage 1 (pose) — built; posture/face/full-body/head_box attributes.
 - [x] Instructor detection (`classify_tracks`) — **validated on both rooms and
       both arrival periods; zero false positives after the duration gate.**
-- [x] **Stage 2 (current) — segmentation pipeline BUILT** (`stage2_segment.py` +
-      `stage2_path.py`); rendered at k=0.5 and k=1.0. See "Stage 2 (CURRENT)".
-- [x] **Stage 2 (previous, reactive) — BUILT & TUNED** on `pose_v2_22-32.json`.
-      Full pipeline order inside `stage2_plan.py`:
-      `interpolated_target (head_box center)` → `suppress_transients` →
-      `centered_smooth (presmooth)` → `look-ahead time-shift` →
-      `plan_axis (deadzone + re-center hysteresis + accel-limited trapezoidal)`.
-      **CURRENT TUNED CONFIG (640×360 crop)** → `camerapath_640_final.json`,
-      render `eptz_full_10min_final.mp4`:
-      ```
-      python stage2_plan.py data/pose_v2_22-32.json --crop-w 640 --crop-h 360 \
-        --deadzone-x 180 --deadzone-y 60 --max-speed-x 6 --max-speed-y 3 \
-        --smooth-time 1.0 --suppress-transients 4 --presmooth 15 \
-        --settle-frac 0.12 --lookahead 0.5 -o data/camerapath_640_final.json
-      ```
-      Result: calm (10.0% moving), peak accel **0.200 px/frame²** = exactly the
-      configured limit (max_speed_x/(smooth_time*fps) = 6/30), motion 92% at
-      |a|=0, symmetric ease-in==ease-out, 101px head margin.
-      **Camera center is stored in FLOAT** (`center: [cx,cy]` per frame) next to
-      the integer `crop` rect — the controller always solved in float; the JSON
-      used to keep only the int crop, which made every diagnostic read a
-      1 px/frame² quantization floor that wasn't real motion. Diagnostics read
-      `center` when present (falling back to the crop rect for older paths);
-      stage 3 still renders the integer `crop`.
-      (FIXED — see "Edge clamp / stopping bound" below; the accel limit now holds
-      everywhere, no exceptions.)
+- [x] **Stage 2 — segmentation pipeline BUILT & TUNED** (`stage2_segment.py` +
+      `stage2_path.py`). Defaults are the config; see "Stage 2" above.
+      NOTE: an earlier reactive controller (`stage2_plan.py`) was built, tuned and
+      then REMOVED once this replaced it — it is in git history up to commit
+      f1c2623 if a comparison render is ever needed. Its `data/camerapath_640_*`
+      artifacts may still be on disk but are no longer reproducible.
 - [~] Stage 3 — WORKS, not yet a script. Pattern: `draw_path.py --crop-out`
       (cv2 per-frame crop, silent) → ffmpeg remux source audio + h264:
       `ffmpeg -ss <startS> -t <durS> -i <source> -i <silentcrop> -map 1:v:0
        -map 0:a:0 -c:v libx264 -pix_fmt yuv420p -crf 23 -c:a aac -shortest out.mp4`.
 
-### Stage-2 tuning learnings — REACTIVE controller (`stage2_plan.py`, superseded)
-These describe the previous approach. Kept because they are why the segmenter is
-shaped as it is: #8 (the look-ahead cliff) is the same over-lead failure as S4,
-and the "Edge clamp / stopping bound" fix below is a general correctness fix.
-1. **Deadzone must SCALE WITH CROP SIZE** (200px right for 1280 crop; too big for
-   640). And size it to the subject's **natural in-place movement** (writing,
-   gesturing, turning) so the camera reacts only to real relocations — the
-   instructor swings ~200px in place at the board; dz≈180 holds through it.
-   Bigger deadzone = less movement + looser frame + less margin.
-2. **Re-centering** (`--settle-frac`): once a pan starts, commit to CENTERING the
-   subject, don't stop at the deadzone edge — else he's left at the boundary and
-   every turn re-triggers a micro-pan (pan events 237→50 when fixed).
-3. **Symmetric accel limit** (trapezoidal controller): caps velocity change both
-   directions so pan ONSETS are as soft as stops (SmoothDamp accelerated hardest
-   at the start). `--smooth-time` = ramp time 0→max_speed.
-4. **Look-ahead** (`--lookahead`): aim at the FUTURE target so pans start early +
-   subject gets lead room. Decouples smoothness from margin — refills the margin
-   soft starts would drain, so you can pick a softer smooth-time. This is what
-   makes ~1.0 smooth-time optimal (was capped ~0.7 without it).
-5. **Transient suppression** (`--suppress-transients`): holds through excursions
-   that leave the deadzone and RETURN within the window (offline advantage).
-   Handles sharp round-trips (t=76 crossing); does NOT handle in-place oscillation
-   (that's what the deadzone size is for).
-6. Measure accel from the **float `center`**, not the int `crop`. The int rect
-   quantizes to whole pixels, which floors peak |a| at 1 px/frame² and hides
-   everything below it. With float centers the accel limit is honored exactly.
-7. **`--adaptive-speed`: pan at the SUBJECT's pace, not an absolute rate.** The
-   fixed `--max-speed-x` was the one hand-guessed number in the config (nothing
-   recorded why 6). Adaptive derives each pan's cap from how fast the instructor
-   is actually moving in that region: `cap = speed_gain * regional_speed`,
-   clamped to `[min_speed_frac*max_speed, max_speed]`. `regional_speed` is a
-   forward-looking **speed-weighted mean** `sum(s²)/sum(s)` over `--speed-window`
-   seconds — a plain mean collapses to ~0 (median subject speed is 0.2 px/frame,
-   he's stationary most of the time), a raw max latches onto detection jitter.
-   The cap is **frozen at pan onset** (a mid-pan change would break trapezoid
-   symmetry and the stopping-distance guarantee), and accel still derives from it
-   as `cap/ramp_frames` — so `smooth_time` stays the invariant: a fast pan ramps
-   harder but takes the SAME time to reach cruise.
-   **`--speed-gain 1.0` is the right setting, paired with a bigger `--lookahead`.**
-   (An earlier note here claimed gain must exceed 1 or the camera "can never close
-   the gap" — WRONG. The camera only has to out-pace the subject *on average*: he
-   always eventually stops, and the re-centering commit keeps the camera moving
-   until he's centered. Gain 1.0 is simply laggier, and look-ahead buys that back.)
-   At gain 1.0 the camera pans at exactly the pace the subject moves — measured
-   peak |v| 5.62, i.e. **the `--max-speed-x` ceiling of 6 never binds and is now
-   inert**. The last hand-guessed number in the config stopped mattering.
-   Measured (g=1.0, lookahead 1.5 vs fixed 6.0): peak |v| in the busy window
-   6.00→2.84, peak |a| 0.200→0.095, min head margin 101→**110px**.
-   Note % moving RISES (10.0→18.9%) because slow pans last longer — with adaptive
-   speed, "% moving" is no longer a calmness proxy; judge by peak |v| per pan.
-8. **Look-ahead has a CLIFF, and it's the same bug class as the fixed speed cap.**
-   Lead distance = subject_speed × lookahead, so a FIXED look-ahead *time*
-   over-leads exactly when the subject is fastest — the worst possible moment.
-   Sweep at gain 1.0 (mean |subject−center| / min head margin):
-   ```
-   0.50s  69.6px / 95px      1.50s  54.3px / 110px   <- recommended
-   0.75s  64.3px / 104px     2.00s  53.3px / 110px
-   1.00s  60.6px / 109px     2.50s  44.9px / 110px   <- edge of the cliff
-   1.25s  57.2px / 109px     3.00s  44.9px /  41px   <- margin collapses
-                             3.50s  47.2px / -42px   <- HEAD CLIPPED
-   ```
-   Centering improves monotonically to ~2.5s then falls off a cliff. The failure
-   is a real over-anticipation case, not an end-of-clip artifact: **frames
-   56420–56570**, the instructor sprints x=500→1147 (647px in ~5s, ~4.3px/frame).
-   At 3.0s the camera is at 946 while he's at 698 — leading him by 250px, so he
-   trails out the BACK of the frame. Use **1.5s**: on the flat part of the curve
-   with a full second of headroom. 2.0–2.5s centers slightly tighter but sits one
-   step from the cliff — don't, unless the lead is distance-clamped.
-9. **`--adaptive-lookahead`: hold the lead DISTANCE constant, not the lead time.**
-   `lead_frames = lead_frac*deadzone / regional_speed`, clamped to
-   `[--min-lookahead, --max-lookahead]` seconds. Short lead on a sprint, long
-   lead on a slow drift — anticipation is large when safe, self-limiting when not.
-   Measured at the 56420–56570 sprint (max |subject−center|):
-   ```
-   fixed 2.5s          mean 44.9  max 175.5   sprint 169.4
-   fixed 3.0s          mean 44.9  max 253.6   sprint 253.6   <- the cliff
-   adaptive frac 1.0   mean 48.3  max 179.1   sprint 135.7   <- best worst-case
-   adaptive frac 2.0   mean 45.1  max 253.6   sprint 253.6
-   ```
-   **Honest result: adaptive fixes the case it was designed for (sprint over-lead
-   253→136px) but does NOT improve average centering (48.3 vs 44.9).** Pick by
-   what you care about: fixed 2.5s centers slightly better on average, adaptive
-   frac 1.0 has the better worst case — and worst case is what clips heads.
-   Adaptive also degrades gracefully (103→86→79px margin) where fixed falls off a
-   cliff (110→41px), and its knob is content-relative so it should transfer
-   across rooms and crop sizes.
-   `--max-lookahead` is LOAD-BEARING: raising it 3→5s makes things worse
-   (mean 59.8, max 331) — when he is slow the derived lead gets huge, and the
-   target that far ahead may already be mid-sprint. Leave it at 3s.
-   `lead_frac 1.0` (lead distance == one deadzone) is the sweet spot; `2.0` gives
-   back the cliff because a 360px lead is simply too much lead.
-10. **`--auto-lookahead` searches the lead in code** — no more hand sweeps. Plans
-   a path per candidate and picks the best-CENTERED one that still holds
-   `--min-margin` (default 90px). The margin floor is a hard CONSTRAINT, not a
-   weighted term: centering improves monotonically right up to the over-lead
-   cliff, so a blended objective would happily walk off it. Searches `--lead-frac`
-   when `--adaptive-lookahead` is on, else `--lookahead` seconds. Reproduces the
-   hand sweep exactly. ~10 plans ≈ seconds. Caveat: it tunes to whatever dataset
-   you hand it — re-run per room, and sanity-check the chosen value is not sitting
-   on a cliff edge (the printed table shows the neighbours, so look at them).
-
-### Edge clamp / stopping bound — the accel limit is now exact
-Peak |a| used to blow past the configured limit (1.394 vs 0.187) at ONE moment,
-frame ~41880, where the camera reaches the left frame edge (cx=320=cw/2; the
-instructor walks to cx≈300, outside what a 640 crop can center). Three separate
-bugs stacked; all three had to go before the limit held:
-1. **Aiming somewhere unreachable.** `goal` was the raw subject position, which
-   can lie outside `[center_min, center_max]`, so the camera arrived at the wall
-   at full speed and the position clamp truncated it — a hard stop that bypasses
-   the accel limiter entirely. FIX: **clamp `goal`, not just the position.** The
-   wall becomes an ordinary target and the existing stopping logic eases into it.
-2. **A "float-rounding guard" that was itself a hard stop.** Zeroing `v` when the
-   step would cross the limit just relocates the discontinuity — the camera still
-   went from moving to stopped in one frame. FIX: **never step PAST the goal**
-   (`v = min(v, error)` signed) so it lands exactly instead of being cut.
-3. **The stopping bound was the CONTINUOUS one.** `v <= sqrt(2*a*e)` is
-   self-consistent only for infinitesimal steps; taking a whole frame before
-   re-evaluating drifts velocity ABOVE the curve, and once above it the accel
-   limit can never recover — it brakes flat-out and still arrives hot. FIX: the
-   discrete-exact bound. Summing the real ramp `v + (v-a) + ... + 0 =
-   (v²+a·v)/(2a) = e` and solving gives
-   **`v_stop = (-a + sqrt(a² + 8·a·e)) / 2`**, which starts braking slightly
-   earlier and lands on the goal.
-This last one is a **global** correctness fix, not an edge-case one — it applies
-to every stop the camera makes. Result: peak |a| = **0.187 = exactly the limit**,
-across the whole 10 min, no outliers. Approach to the wall is now a clean linear
-deceleration ramp. Cost: nothing (centering 44.9→44.8px, margin 110→108px).
-NOTE this only fixes the SMOOTHNESS of reaching the edge — the instructor still
-walks beyond what a 640 crop can center. That's the crop-size decision, still open.
-
-### Stage-2 tuning playbook (how to iterate — tune against numbers, not vibes)
-The loop we used. Each pass is seconds (no video decode) except the final render.
-
-1. **Plan** a path with the params you want to try:
-   `python stage2_plan.py data/pose_v2_22-32.json --crop-w 640 --crop-h 360 <params> -o data/_try.json`
-   → it prints **% moving** + **pan-x range**.
-2. **Measure smoothness:** `python plot_accel.py data/_try.json -o data/_a.png`
-   → prints **peak |accel|** (and the plot shows the velocity trapezoids).
-3. **Measure framing safety:** `python plot_regions.py data/pose_v2_22-32.json data/_try.json -o data/_r.png`
-   → prints **min head margin** (flags `HEAD CLIPPED` if the head leaves frame).
-4. **Eyeball a hard moment** if needed (overlay of a window):
-   `python draw_path.py data/_try.json --pose data/pose_v2_22-32.json --start-frame 41850 --nframes 400 -o data/_w.mp4`
-   (far-left excursion ~frame 42000; frame 50000 = in-place writing/turning.)
-5. Read the numbers, adjust one knob, repeat. Delete `data/_*` scratch when done.
-
-**Target ranges (640×360 crop):** min head margin **> ~90px** (below ~60 risks
-clipping); peak |accel| ≈ **max_speed_x/(smooth_time·fps)** — it should equal the
-configured limit, so anything above it is a bug (edge clamp, target jump), not
-tuning; % moving = taste (calmer ≈ 8–10%).
-
-**Symptom → knob** (change ONE at a time):
-| symptom | knob | direction | cost |
-|---|---|---|---|
-| nervous micro-pans as subject turns in place | `--deadzone-x` | ↑ (size to in-place swing) | looser frame, less margin |
-| pans feel abrupt/jerky | `--smooth-time` | ↑ (softer ramps) | more moving time |
-| subject drifts to edge on fast walks (low margin) | `--lookahead` | ↑ (anticipate) | — (nearly free; refills margin) |
-| subject sits off-center during holds | `--settle-frac` | ↓ (center tighter) / check re-centering on | — |
-| camera chases a passing student / brief excursion | `--suppress-transients` | ↑ | may ignore a real short move |
-| camera moves too much overall | `--deadzone-x` | ↑ | looser frame, less margin |
-| small corrections feel like twitches (fast move for a tiny distance) | `--adaptive-speed` | on (`--speed-gain 1.0`) | pans last longer; % moving rises |
-| adaptive pans lag behind the subject | `--lookahead` | ↑ (NOT `--speed-gain`) | cliff past ~2.5s — see learning 8 |
-| head clipped at frame edges | crop size | ↑ (wider) OR check clamp | — |
-
-**Key coupling:** `--lookahead` decouples smoothness from margin (it refills the
-margin that a soft `--smooth-time` drains) — so raise look-ahead FIRST, then you
-can afford a softer smooth-time. Deadzone trades movement for framing tightness.
-Start from the CURRENT TUNED CONFIG above and nudge from there.
-
-### Open TODOs — segmentation pipeline (current)
+### Open TODOs — segmentation pipeline
 - **Expose `speed_frac` / `min_speed`** from `fit_transit` as CLI flags (see S8).
 - **Decide k** — `--pan-speed-frac` 0.5 vs 1.0 is an unresolved LOOK call; both
   are rendered. The numbers do not separate them (S5).
@@ -544,14 +324,13 @@ Start from the CURRENT TUNED CONFIG above and nudge from there.
 - **Vertical is never segmented on**, only checked (`--coverage-y`, all 10 holds
   pass). If a room has real vertical movement this needs its own segmentation.
 - **`--coverage` should scale with crop size / head size** — same resolution-
-  independence problem as the reactive params (see the TODO below).
-- **Fragment-stitching** still unsolved for video_1; the segmenter needs a
-  continuous target just as much as the reactive controller did.
+  independence problem as the crop-size TODO below.
+- **Fragment-stitching** still unsolved for video_1 (see the test case below).
 
 ### Open TODOs for stage 2/3
 - **Decide final crop size** — 640×360 is low-res for delivery. 1280×720 = calmer
-  wide look but can't center the subject at cx<640 (clamps). Re-tune deadzone if
-  crop size changes (learning #1).
+  wide look but can't center the subject at cx<640 (clamps). `--coverage` should
+  be re-checked if crop size changes.
 - **Verify the t≈76s crossing** is absorbed now (use `pose_v2_5min.json`).
 - **Fragment-merging** for the video_1 multi-id case (`pose_v1_first5.json`) —
   the current classifier labels all fragments instructor, but the aim path needs
@@ -560,12 +339,11 @@ Start from the CURRENT TUNED CONFIG above and nudge from there.
 - **Headroom composition** — currently aims crop CENTER at head_box center; could
   bias the head toward the upper third.
 - **Make stage-2 params SCALE WITH OUTPUT SIZE (resolution-independent).** Right
-  now deadzone/max-speed/etc. are absolute pixels hand-tuned for the 640×360 crop,
-  so changing crop size means re-tuning (see learning #1). Instead express them
+  now `--coverage` is absolute pixels chosen for the 640×360 crop, so changing
+  crop size means re-checking it. Instead express it
   relative to output dimensions and/or — better — to the **subject's head_box
   size** (its width/height is a natural, content-aware scale: how big the person
-  appears). E.g. deadzone ≈ k·head_width, max-speed/accel and settle as fractions
-  of the frame or head size. Would let one config work across crop sizes, camera
+  appears). E.g. coverage ≈ k·head_width. Would let one config work across crop sizes, camera
   distances, and rooms without per-case tuning.
 - **Automatic zoom in/out (dynamic crop size) for MULTIPLE presenters.** Today the
   crop size is FIXED. Add zoom so the crop widens to frame all active presenters
@@ -574,7 +352,7 @@ Start from the CURRENT TUNED CONFIG above and nudge from there.
   *actively presenting* right now (persistence + maybe facing/motion); (b) crop
   size = fit the union of active-presenter head_boxes (+ padding), locked to the
   output aspect ratio; (c) smooth the ZOOM like we smooth the pan — velocity/accel
-  limits + deadzone + look-ahead on crop size, so it eases in/out and doesn't
+  limits on crop size, so it eases in/out and doesn't
   pump; (d) a min zoom (tightest solo framing) and max zoom (widest = whole
   stage). This subsumes the open "second presenter" decision and pairs naturally
   with head-size-based param scaling (zoom changes apparent head size → params

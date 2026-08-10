@@ -8,13 +8,12 @@ top in grey — so the plot reads as "does he stay inside the band, and where in
 the band does he actually spend his time". Wherever the grey line rides the edge
 of a band, the hold is at its framing limit.
 
-Pass --camerapath to overlay a reactive stage-2 path for comparison: the number
-of distinct level changes is the pan count, so the two approaches can be read
-against each other directly.
+Pass --camerapath to overlay any camera path for comparison — e.g. the same
+segmentation at a different --coverage.
 
 Example:
-    python plot_segments.py data/segments_640.json data/pose_v2_22-32.json \
-        --camerapath data/camerapath_640_auto.json -o data/segments.png
+    python plot_segments.py data/segments_c170.json data/pose_v2_22-32.json \
+        -o data/segments.png
 """
 import argparse
 import json
@@ -23,14 +22,14 @@ import os
 import numpy as np
 
 from plot_target import interpolated_target
-from stage2_plan import centered_smooth, suppress_transients
+from stage2_segment import centered_smooth, suppress_transients
 
 
 def main():
     ap = argparse.ArgumentParser(description="Plot stage-2a segments vs subject path")
     ap.add_argument("segments_json")
     ap.add_argument("pose_json")
-    ap.add_argument("--camerapath", help="optional reactive camerapath to overlay")
+    ap.add_argument("--camerapath", help="optional camerapath to overlay")
     ap.add_argument("-o", "--output", default="data/segments.png")
     args = ap.parse_args()
 
@@ -92,7 +91,7 @@ def main():
         cx = np.array([c["center"][0] for c in cp["frames"]])
         npans = int(np.count_nonzero(np.diff((np.abs(np.diff(cx)) > 1e-9).astype(int)) > 0))
         ax.plot(cf, cx, color="#e0603a", lw=1.3, alpha=0.9,
-                label=f"reactive camerapath ({npans} pans)", zorder=6)
+                label=f"overlaid camerapath ({npans} pans)", zorder=6)
 
     s = sg["summary"]
     ax.set_ylabel("x position (px)")
