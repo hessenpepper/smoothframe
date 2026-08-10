@@ -141,7 +141,10 @@ or furniture/semantic detection (chairs=audience, whiteboard/podium=stage).
   - Coverage A/Bs, all at k=0.75 / blend 2s so coverage is the only variable:
     `eptz_c100_10min.mp4` (R=100, 25 pans, tight), `eptz_c150_10min.mp4` (R=150),
     `eptz_k075_blend2_10min.mp4` (R=200). Plus `segments_c100/c150.json`,
-    `camerapath_c100/c150.json`, `accel_c100_fixed.png`, `accel_c150.png`.
+    `camerapath_c100/c150.json`, `segments_c150.json`.
+  - `camerapath_k075_b2.json` — R=200 at blend-time 2s, the lowest peak accel
+    measured (0.061); its render is `eptz_k075_blend2_10min.mp4`.
+  - `transition3_walk.mp4` completes the transition A/B set (`--pan-span walk`).
   - `segments_k05.json` / `camerapath_k05.json` / **`eptz_k05_10min.mp4`** — the
     current render (k=0.5). `regions_k05.png` = its margin check.
   - `segments_640.json` / `camerapath_seg.json` / `eptz_segmented_10min.mp4` —
@@ -156,8 +159,8 @@ or furniture/semantic detection (chairs=audience, whiteboard/podium=stage).
     0.91 px/f), `transition3_seg.mp4` (k=1.0), `transition3_k075.mp4`,
     `transition3_k05.mp4`; `pan7_walk.mp4` vs `pan7_seg.mp4` (the `--pan-span
     walk` failure case).
-- **`regions_final.png`, `accel_final.png`** — live diagnostics for the current
-  config (regenerate with plot_regions.py / plot_accel.py after any change).
+- Per-config diagnostics (`accel_*.png`, `regions_*.png`, `segments_*.png`) are
+  all REGENERABLE in seconds from the JSONs — delete freely, don't archive them.
 - **`scene_map.png`, `scene_regions.json`** — stage vs audience analysis reference.
 - **`clean_frame.png`** — clean bg frame (v2 t=480) for overlays.
 Note: all intermediate tuning renders/plots/camerapaths were deleted; regenerate
