@@ -80,17 +80,30 @@ def main():
     fig, axes = plt.subplots(npanel, 1, figsize=(13, 3.2 * npanel), sharex=True)
     if aim is not None:
         ax0, ax1, ax2 = axes
-        deadzone = cp["params"].get("deadzone_x")
+        # Which band to shade depends on which stage 2 made the path. The segmenter
+        # has a COVERAGE radius (how far he may sit from center and still be framed
+        # — a guarantee the holds are solved against); the reactive controller has a
+        # DEADZONE (how far he may stray before a pan is triggered). They look alike
+        # on the plot but mean opposite things: one is an outcome, one is a trigger.
+        band = cp["params"].get("coverage")
+        if band:
+            band_label, subtitle = "coverage", (
+                "Subject vs camera  — each hold is solved so he stays inside the "
+                "coverage band; the camera moves only between holds")
+        else:
+            band = cp["params"].get("deadzone_x")
+            band_label, subtitle = "deadzone", (
+                "Subject vs camera  — camera holds while the instructor stays "
+                "in the deadzone, then pans to re-center")
         ax0.plot(aim[0], aim[1], color="#888", lw=1.0, label="instructor (head_box cx)")
         ax0.plot(frames, cx, color="#37c", lw=1.6, label="camera center")
-        if deadzone:
-            ax0.fill_between(frames, cx - deadzone, cx + deadzone, color="#37c",
-                             alpha=0.12, lw=0, label=f"deadzone ±{deadzone:g}px")
+        if band:
+            ax0.fill_between(frames, cx - band, cx + band, color="#37c",
+                             alpha=0.12, lw=0, label=f"{band_label} ±{band:g}px")
         ax0.set_ylabel("x position (px)")
         ax0.grid(True, alpha=0.3)
         ax0.legend(loc="upper right", fontsize=8, ncol=3)
-        ax0.set_title("Subject vs camera  — camera holds while the instructor stays "
-                      "in the deadzone, then pans to re-center", fontsize=10, loc="left")
+        ax0.set_title(subtitle, fontsize=10, loc="left")
     else:
         ax1, ax2 = axes
 
